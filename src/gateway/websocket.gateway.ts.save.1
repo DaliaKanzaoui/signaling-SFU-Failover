@@ -1,0 +1,461 @@
+import {
+  ConnectedSocket,
+  MessageBody,
+  OnGatewayConnection,
+  OnGatewayDisconnect,
+  OnGatewayInit,
+  SubscribeMessage,
+  WebSocketGateway,
+} from '@nestjs/websockets';
+import { Server, WebSocket } from 'ws';
+import { forwardRef, Inject, Logger, UseGuards } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { SourceNotFoundException } from '../common/exceptions/source-not-found.exception';
+import { v4 as uuidv4 } from 'uuid';
+import {
+  BAD_REQUEST_EXCEPTION,
+  DESC_ALREADY_EXIST,
+  DESC_MISSING_TARGET,
+  DESC_MISSING_TYPE,
+  DESC_TARGET_NOT_FOUND,
+  ERROR,
+  ERROR_CODE_ALREADY_EXIST,
+  ERROR_CODE_MISSING_TARGET,
+  ERROR_CODE_MISSING_TYPE,
+  ERROR_CODE_TARGET_NOT_FOUND,
+  MISSING_SOURCE,
+  MSG_ALREADY_EXIST,
+  MSG_MISSING_TARGET,
+  MSG_MISSING_TYPE,
+  MSG_TARGET_NOT_FOUND,
+  NOT_FOUND_EXCEPTION,
+} from '../common/constants/exception.constants';
+import {
+  CAMERA_PEER_TYPE,
+  CHANNEL_PREFIX,
+  INT_MSG_TYPE_DISCONNET,
+  MESSAGE,
+  PING,
+  PONG,
+  REGEX_CAMERA_ID,
+  REGISTER_CLIENT,
+  SIGNALING_SERVER,
+  VIDEO_ANSWER_MSG,
+  VIDEO_REQUEST_MSG,
+} from '../common/constants/common.constants';
+import { CammediatorConnector } from 'src/cammediator-connector/cammediator-connector.service';
+import { KpiLogMetadata } from 'src/common/logger/custom.logger.kpi.logmetada';
+import { ElogID } from 'src/common/logger/custom.logger.constants';
+import { SignalingStats } from 'src/common/models/signaling.stats';
+
+@WebSocketGateway(6503, {
+  transports: ['websocket'],
+})
+export class WebsocketGateway
+  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
+{
+  public connectedWebsockets: Map<string, WebSocket> = new Map();
+  private readonly logger = new Logger(WebsocketGateway.name);
+  private signalingStats: SignalingStats = new SignalingStats();
+  private serverId: string = '';
+
+  constructor(
+    @Inject(forwardRef(() => CammediatorConnector))
+    private readonly cammediatorConnector: CammediatorConnector,
+  ) {
+    let uuid = uuidv4();
+    this.serverId = 'server-' + uuid.substr(0, uuid.indexOf('-'));
+    this.logger.log(
+      new KpiLogMetadata(
+        'Server ID <' + this.serverId + '>',
+        ElogID.WS_GW_SERVER_ID,
+      ),
+    );
+  }
+
+  afterInit(server: Server) {
+    this.logger.log(
+      new KpiLogMetadata(
+        `Websocket server initialized`,
+        ElogID.WS_GW_SERVER_INIT,
+      ),
+    );
+  }
+
+  handleConnection(@ConnectedSocket() client: WebSocket, ...args: any[]) {
+    this.logger.log(
+      new KpiLogMetadata(
+        `Websocket client connected`,
+        ElogID.WS_GW_CLIENT_CONNECTED,
+      ),
+    );
+    client.isRegistered = false;
+    const timeout = setTimeout(() => {
+      if (client) {
+        if (client.isRegistered === false) {
+          this.logger.warn(
+            new KpiLogMetadata(
+              `Closing connection for unauthorized client`,
+              ElogID.WS_GW_CLIENT_CLOSED,
+            ),
+          );
+          if (client) client.close();
+        }
+      }
+    }, 3000);
+  }
+
+  @SubscribeMessage(REGISTER_CLIENT)
+  onRegisterClient(
+    @ConnectedSocket() client: WebSocket,
+    @MessageBody() data: { peerType: string; id: string; date: number },
+  ) {
+    this.logger.log(
+      new KpiLogMetadata(
+        `Registering client in websocket server with source '${data.id}'`,
+        ElogID.WS_GW_CLIENT_REGISTRED,
+      ),
+    );
+    if (client) client.isAlive = true;
+    if (client) client.isRegistered = true;
+
+    //check if client name already exists -> close connection
+    if (client && this.isClientNameExist(data.id)) {
+      if (data.peerType === CAMERA_PEER_TYPE) {
+        this.logger.warn(
+          new KpiLogMetadata(
+            `Client name already exists, connection will be restart`,
+            ElogID.WS_GW_CLIENT_EXIST_RESTART,
+          ),
+        );
+
+        this.connectedWebsockets.get(data.id).close();
+        this.connectedWebsockets.delete(data.id);
+        this.addStatClientDisconnected(data.id);
+      } else {
+        this.logger.warn(
+          new KpiLogMetadata(
+            'Client <' +
+              data.id +
+              '> already exists, connection will be closed',
+            ElogID.WS_GW_CLIENT_EXIST_CLOSE,
+          ),
+        );
+
+        this.sendErrorMessage(
+          client,
+          BAD_REQUEST_EXCEPTION,
+          ERROR_CODE_ALREADY_EXIST,
+          MSG_ALREADY_EXIST,
+          DESC_ALREADY_EXIST,
+        );
+        client.close();
+        return;
+      }
+    }
+
+    if (data.peerType === CAMERA_PEER_TYPE) {
+      // send disconnect event to ohter instance
+    }
+
+    //save clientIdentifier
+    this.connectedWebsockets.set(data.id, client);
+    //subscribe to channel sigchannel-<id>
+    //send ping message
+    client.send(JSON.stringify({ event: PING }));
+    // add stats
+    this.addStatClientConnected(data.peerType);
+  }
+~.
+  @SubscribeMessage(MESSAGE)
+  onResponse(
+    @MessageBody()
+    data: {
+      source: string;
+      target: string;
+      type: string;
+      headers: string;
+    },
+  ) {
+    delete data.headers;
+    this.setStreamingStatus(data.source, data.type, data.target);
+
+    let self = this;
+    if (data.type === VIDEO_REQUEST_MSG) {
+      this.cammediatorConnector.isCameraConnected(
+        data.target,
+        function callback(isConnected) {
+          if (isConnected === false) {
+            self.logger.error(
+              new KpiLogMetadata(
+                'Target <' + data.target + '>' + ' not found',
+                ElogID.WS_GW_TARGET_NOT_FOUND,
+              ),
+            );
+            self.sendErrorMessage(
+              self.connectedWebsockets.get(data.source),
+              NOT_FOUND_EXCEPTION,
+              ERROR_CODE_TARGET_NOT_FOUND,
+              MSG_TARGET_NOT_FOUND,
+              DESC_TARGET_NOT_FOUND,
+            );
+          } else {
+            self.sendToClient(data);
+          }
+        },
+      );
+    } else {
+      this.sendToClient(data);
+    }
+  }
+
+  private setStreamingStatus(source: string, type: string, target: string) {
+    if (type === VIDEO_ANSWER_MSG) {
+      this.logger.log(
+        new KpiLogMetadata(
+          `Streaming OK with camera : <${target}>`,
+          ElogID.SIG_STATS_STREAM_OK,
+        ),
+      );
+    } else if (type !== VIDEO_REQUEST_MSG) {
+      this.logger.log(
+        new KpiLogMetadata(
+          `Receiving message type '${type}' from '${source}`,
+          ElogID.WS_GW_SERVER_MSG_RECV,
+        ),
+      );
+    }
+  }
+
+  private sendToClient(data) {
+    let connexion = this.connectedWebsockets;
+
+    if (!data.source) {
+      this.logger.error(
+        new KpiLogMetadata(
+          'Receive message without Source field',
+          ElogID.WS_GW_SOURCE_NOT_FOUND,
+        ),
+      );
+      throw new SourceNotFoundException(NOT_FOUND_EXCEPTION, MISSING_SOURCE);
+    }
+
+    if (!data.target) {
+      this.logger.error(
+        new KpiLogMetadata(
+          'Missing Target from Source = <' + data.source + '>',
+          ElogID.WS_GW_TARGET_MISSING,
+        ),
+      );
+      this.sendErrorMessage(
+        connexion.get(data.source),
+        BAD_REQUEST_EXCEPTION,
+        ERROR_CODE_MISSING_TARGET,
+        MSG_MISSING_TARGET,
+        DESC_MISSING_TARGET,
+      );
+    }
+
+    if (!data.type) {
+      this.logger.error(
+        new KpiLogMetadata(
+          'Missing Type from Source = <' + data.source + '>',
+          ElogID.WS_GW_TYPE_MISSING,
+        ),
+      );
+
+      this.sendErrorMessage(
+        connexion.get(data.source),
+        BAD_REQUEST_EXCEPTION,
+        ERROR_CODE_MISSING_TYPE,
+        MSG_MISSING_TYPE,
+        DESC_MISSING_TYPE,
+      );
+    }
+
+    const response = { event: MESSAGE, data: data };
+    this.sendRequestToClient(data.source, data.target, response, connexion);
+  }
+
+  @SubscribeMessage(PONG)
+  onPong(@ConnectedSocket() client: WebSocket, @MessageBody() data: any) {
+    if (data && data.debugInfo && data.debugInfo.lastSessionInfo) {
+      this.logger.log(
+        new KpiLogMetadata(
+          'Save data from Pong : ' + JSON.stringify(data),
+          ElogID.WS_GW_CLIENT_PONG,
+        ),
+      );
+    }
+    this.connectedWebsockets.get(data.name).isAlive = true;
+  }
+
+  @Cron(CronExpression.EVERY_10_SECONDS)
+  handlePing() {
+    this.connectedWebsockets.forEach((client: WebSocket, id: string) => {
+      if (client) {
+        if (client.isAlive === false) {
+          this.logger.log(
+            new KpiLogMetadata(
+              `Closing connection for inaccessible client '${id}'`,
+              ElogID.WS_GW_CLOSE_CLIENT_INAC,
+            ),
+          );
+          this.connectedWebsockets.delete(id);
+          client.close();
+
+          // add stats
+          this.addStatClientDisconnected(id);
+        }
+        client.isAlive = false;
+        client.send(JSON.stringify({ event: PING }));
+      }
+    });
+  }
+
+  addStatClientConnected(peerType: string) {
+    if (peerType === CAMERA_PEER_TYPE) {
+      this.signalingStats.incrementCameraConnectedCount();
+    } else {
+      this.signalingStats.incrementMobileConnected();
+    }
+    this.printStats();
+  }
+
+  addStatClientDisconnected(id: string) {
+    // add stats
+    if (id.match(REGEX_CAMERA_ID)) {
+      this.signalingStats.decrementCameraConnectedCount();
+    } else {
+      this.signalingStats.decrementMobileConnected();
+    }
+    this.printStats();
+  }
+
+  printStats() {
+    let kpiSignaling = new KpiLogMetadata(
+      'Signaling Server Stats : ' +
+        'ClientConnected=' +
+        this.signalingStats.getTotalClientConnectedCount() +
+        ', ' +
+        'Mobile=' +
+        this.signalingStats.getMobileConnectedCount() +
+        ', ' +
+        'Camera=' +
+        this.signalingStats.getCameraConnectedCount(),
+      ElogID.SIG_STATS,
+    );
+    kpiSignaling.setCameraConnectedCount(
+      this.signalingStats.getCameraConnectedCount(),
+    );
+    kpiSignaling.setClientConnectedCount(
+      this.signalingStats.getTotalClientConnectedCount(),
+    );
+    kpiSignaling.setMobileConnectedCount(
+      this.signalingStats.getMobileConnectedCount(),
+    );
+    this.logger.log(kpiSignaling);
+  }
+
+  handleDisconnect(client: WebSocket) {
+    this.logger.log(
+      new KpiLogMetadata(
+        `Websocket client disconnected`,
+        ElogID.WS_GW_CLIENT_DISCONN,
+      ),
+    );
+    this.connectedWebsockets.forEach((client: WebSocket, id: string) => {
+      if (client.readyState === 3) this.connectedWebsockets.delete(id);
+    });
+  }
+
+  /**
+   * function used to verify the unicity of the connected client
+   * @param clientIdentifier
+   */
+
+  isClientNameExist(clientIdentifier: string) {
+    return this.connectedWebsockets.has(clientIdentifier);
+  }
+
+  /**
+   * send message to a specific client
+   * @param clientIdentifier
+   * @param message
+   */
+  sendRequestToClient(
+    source: string,
+    target: string,
+    message: any,
+    websockets: Map<string, WebSocket>,
+  ) {
+    if (!websockets.has(target)) {
+      return;
+    } else {
+      try {
+        websockets.get(target).send(JSON.stringify(message));
+      } catch (err) {
+        this.logger.error(
+          new KpiLogMetadata(
+            "Message wasn't sent > " +
+              err.message +
+              ', target <' +
+              target +
+              '>',
+            ElogID.WS_GW_MSG_NOT_SENT,
+          ),
+        );
+      }
+    }
+  }
+
+  sendErrorMessage(
+    client: WebSocket,
+    statusCode: number,
+    errorCode: number,
+    message: String,
+    description: String,
+  ) {
+    const response = {
+      event: MESSAGE,
+      data: {
+        type: ERROR,
+        source: SIGNALING_SERVER,
+        statusCode: statusCode,
+        errorCode: errorCode,
+        message: message,
+        description: description,
+      },
+    };
+    try {
+      client.send(JSON.stringify(response));
+    } catch (err) {
+      this.logger.error(
+        new KpiLogMetadata(
+          "Message wasn't sent > " + +err.message,
+          ElogID.WS_GW_ERROR_MSG_NOT_SENT,
+        ),
+      );
+    }
+  }
+
+  public closeClientConnexion(clientId: any) {
+    if (this.connectedWebsockets.has(clientId)) {
+      this.logger.warn(
+        new KpiLogMetadata(
+          `Close client when receive event disconnect`,
+          ElogID.WS_GW_EVENT_INFO_CLOSE_PEER,
+        ),
+      );
+
+      // close connection
+      this.connectedWebsockets.get(clientId).close();
+      this.connectedWebsockets.delete(clientId);
+      this.addStatClientDisconnected(clientId);
+    }
+  }
+
+  public getServerId(): string {
+    return this.serverId;
+  }
+}

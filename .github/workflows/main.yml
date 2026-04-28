@@ -1,0 +1,93 @@
+name: 'SIGNALING SERVER WORKFLOW'
+
+on:
+  push:
+    paths-ignore:
+    - '.github/**'
+    branches:
+     - develop
+     - 'release**'
+     - master
+
+  workflow_dispatch:
+
+jobs:
+
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v2
+
+      - name: Notify teams that we're rollin!
+        uses: toko-bifrost/ms-teams-deploy-card@master
+        if: always()
+        with:
+          github-token: ${{ github.token }}
+          webhook-uri: ${{ secrets.TUS_MS_TEAMS_WEBHOOK_URI }}
+
+      - name: Get branch name
+        uses: nelonoel/branch-name@v1.0.1
+
+      - name: Configure AWS credentials for Protectline Dev QA
+        uses: aws-actions/configure-aws-credentials@v1
+        with:
+          aws-access-key-id: ${{ secrets.ECR_TEAMTOOL_DEV_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.ECR_TEAMTOOL_DEV_AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-west-3
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build, tag, and push image to Amazon ECR
+        id: docker-build
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: signalingserver
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:${BRANCH_NAME}-$IMAGE_TAG .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:${BRANCH_NAME}-$IMAGE_TAG
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v2
+      - name: Code Analysis with Sonar
+        uses: warchant/setup-sonar-scanner@v3
+      - name: Run sonar-scanner
+        env:
+           PROJECTKEY: ${{ secrets.PROJECTKEY }}
+           SONARLOGIN: ${{ secrets.SONARLOGIN }}
+           SONARURL: ${{ secrets.SONARURL }}
+        run: |
+          sonar-scanner -Dsonar.login=$SONARLOGIN  -Dsonar.host.url=$SONARURL  -Dsonar.projectKey=$PROJECTKEY
+       
+  scan:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Get branch name
+        uses: nelonoel/branch-name@v1.0.1
+
+      - name: Configure AWS credentials for Protectline Dev QA
+        uses: aws-actions/configure-aws-credentials@v1
+        with:
+          aws-access-key-id: ${{ secrets.ECR_TEAMTOOL_DEV_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.ECR_TEAMTOOL_DEV_AWS_SECRET_ACCESS_KEY }}
+          aws-region: eu-west-3
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Scan Docker image
+        id: docker-scan
+        uses: alexjurkiewicz/ecr-scan-image@v1.5.0
+        with:
+          repository: signalingserver
+          tag: ${{ env.BRANCH_NAME }}-${{ github.sha }}
+          fail_threshold: high

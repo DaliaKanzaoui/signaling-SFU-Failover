@@ -1,0 +1,41 @@
+<html>
+  <head>
+    <script>
+      const socket = new WebSocket('ws://localhost:6503');
+      socket.onopen = function() {
+        console.log('Connected');
+
+        socket.send(
+          JSON.stringify({
+            event: 'register-client',
+            data: {
+              headers: {
+                Authorization: 'Bearer token' 
+              }, 
+              id: 'mobile', date: 12345678},
+          })
+        );
+        socket.onmessage = function(data) {
+          console.log('register-response ' + data);
+        };
+      
+        socket.send(
+          JSON.stringify({
+            event: 'message',
+            data: {
+              headers: {
+                Authorization: 'Bearer token' 
+              }, 
+              source: 'mobile', target: 'Sercomm', type: 'offer-request'},
+          }),
+        );
+        socket.onmessage = function(data) {
+          console.log('message ' + JSON.stringify(data));
+        };
+        
+      };
+    </script>
+  </head>
+
+  <body></body>
+</html>
