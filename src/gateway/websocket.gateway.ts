@@ -1,3 +1,4 @@
+// websocket.gateway.ts — Signaling server avec orchestration SFU (flux 12 étapes)
 import {
   ConnectedSocket,
   MessageBody,
@@ -189,9 +190,6 @@ export class WebsocketGateway
     this.connectedWebsockets.set(data.id, client);
     client.send(JSON.stringify({ event: PING }));
     this.addStatClientConnected(data.peerType);
-
-    // AFFICHAGE: Nouveau client connecté
-    this.displaySfuAndViewers();
   }
 
   // ============================================================================
@@ -329,7 +327,7 @@ export class WebsocketGateway
         },
       });
 
-      //  Notifier le SFU qu'un nouveau viewer (2ème, 3ème, nième) arrive
+      // ✅ Notifier le SFU qu'un nouveau viewer (2ème, 3ème, nième) arrive
       this.sendMessageToClient(sfuInfo.sfuId, {
         event: MESSAGE,
         data: {
@@ -340,8 +338,6 @@ export class WebsocketGateway
         },
       });
 
-      // AFFICHAGE: Nouveau viewer ajouté
-      this.displaySfuAndViewers();
       return;
     }
 
@@ -370,9 +366,6 @@ export class WebsocketGateway
           message: "Relais en cours d'initialisation, connexion imminente...",
         },
       });
-
-      // AFFICHAGE: Viewer en attente
-      this.displaySfuAndViewers();
       return;
     }
 
@@ -407,9 +400,6 @@ export class WebsocketGateway
           cameraTarget: data.target,
         },
       });
-
-      // AFFICHAGE: Nouveau SFU désigné
-      this.displaySfuAndViewers();
       return;
     }
 
@@ -461,7 +451,7 @@ export class WebsocketGateway
           },
         });
 
-        //  Notifier le SFU qu'un viewer en attente arrive
+        // ✅ Notifier le SFU qu'un viewer en attente arrive
         this.sendMessageToClient(sfuId, {
           event: MESSAGE,
           data: {
@@ -474,9 +464,6 @@ export class WebsocketGateway
       }
       info.pendingViewers = [];
       this.printStats();
-
-      // AFFICHAGE: SFU activé et viewers redirigés
-      this.displaySfuAndViewers();
       return;
     }
 
@@ -522,7 +509,6 @@ export class WebsocketGateway
             ElogID.WS_GW_SFU_FAILED,
           ),
         );
-        this.displaySfuAndViewers();
         continue;
       }
 
@@ -551,9 +537,6 @@ export class WebsocketGateway
           infos: info.infos,
         },
       });
-
-      // AFFICHAGE: Failover - nouveau SFU promu
-      this.displaySfuAndViewers();
     }
   }
 
@@ -570,7 +553,6 @@ export class WebsocketGateway
 
       if (info.viewers.length === 0) {
         this.activeSfuByCamera.delete(cameraTarget);
-        this.displaySfuAndViewers();
         return;
       }
 
@@ -588,9 +570,6 @@ export class WebsocketGateway
           infos: info.infos,
         },
       });
-
-      // AFFICHAGE: Refus - essai avec le suivant
-      this.displaySfuAndViewers();
       return;
     }
   }
@@ -634,7 +613,7 @@ export class WebsocketGateway
           },
         });
 
-        //  Notifier le backup SFU pour chaque viewer à servir
+        // ✅ Notifier le backup SFU pour chaque viewer à servir
         this.sendMessageToClient(backupSfuId, {
           event: MESSAGE,
           data: {
@@ -646,55 +625,8 @@ export class WebsocketGateway
         });
       }
       this.printStats();
-
-      // AFFICHAGE: Backup SFU activé
-      this.displaySfuAndViewers();
       return;
     }
-  }
-
-  // ============================================================================
-  // AFFICHAGE SFU ET VIEWERS (NOUVELLE MÉTHODE)
-  // ============================================================================
-
-  private displaySfuAndViewers(): void {
-    console.log('\n' + '='.repeat(80));
-    console.log(' ÉTAT DES SFU ET VIEWERS');
-    console.log('='.repeat(80));
-
-    if (this.activeSfuByCamera.size === 0) {
-      console.log(' Aucun SFU actif pour le moment\n');
-      return;
-    }
-
-    for (const [cameraId, sfuInfo] of this.activeSfuByCamera.entries()) {
-      console.log(`\n Caméra: ${cameraId}`);
-      console.log(
-        `   └─   SFU: ${sfuInfo.sfuId} (${
-          sfuInfo.isActive ? ' ACTIF' : ' EN ATTENTE'
-        })`,
-      );
-
-      if (sfuInfo.viewers.length > 0) {
-        console.log(`      └─ VIEWERS (${sfuInfo.viewers.length}):`);
-        sfuInfo.viewers.forEach((viewer, index) => {
-          console.log(`         ${index + 1}. ${viewer}`);
-        });
-      } else {
-        console.log(`      └─  Aucun viewer connecté`);
-      }
-
-      if (sfuInfo.pendingViewers.length > 0) {
-        console.log(
-          `      └─  VIEWERS EN ATTENTE (${sfuInfo.pendingViewers.length}):`,
-        );
-        sfuInfo.pendingViewers.forEach((pending, index) => {
-          console.log(`         ${index + 1}. ${pending.source}`);
-        });
-      }
-    }
-
-    console.log('\n' + '='.repeat(80) + '\n');
   }
 
   // ============================================================================
@@ -749,7 +681,7 @@ export class WebsocketGateway
     if (ws) ws.isAlive = true;
   }
 
-  @Cron(CronExpression.EVERY_10_SECONDS)
+  @Cron(CronExpression.EVERY_5_SECONDS)
   handlePing() {
     this.connectedWebsockets.forEach((client: WebSocket, id: string) => {
       if (!client) return;
@@ -764,7 +696,6 @@ export class WebsocketGateway
         this.connectedWebsockets.delete(id);
         client.close();
         this.addStatClientDisconnected(id);
-        this.displaySfuAndViewers();
         return;
       }
       client.isAlive = false;
@@ -796,7 +727,6 @@ export class WebsocketGateway
       this.connectedWebsockets.delete(clientId);
       this.checkAndTriggerSfuFailover(clientId);
       this.addStatClientDisconnected(clientId);
-      this.displaySfuAndViewers();
     } else {
       console.log('=== No clientId on socket — scanning closed sockets ===');
       this.connectedWebsockets.forEach((ws: WebSocket, id: string) => {
@@ -808,7 +738,6 @@ export class WebsocketGateway
           this.checkAndTriggerSfuFailover(id);
           this.connectedWebsockets.delete(id);
           this.addStatClientDisconnected(id);
-          this.displaySfuAndViewers();
         }
       });
     }
@@ -999,7 +928,6 @@ export class WebsocketGateway
     this.connectedWebsockets.get(clientId)?.close();
     this.connectedWebsockets.delete(clientId);
     this.addStatClientDisconnected(clientId);
-    this.displaySfuAndViewers();
   }
 
   public getServerId(): string {
